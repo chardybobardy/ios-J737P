@@ -2,8 +2,8 @@
  * Note FE: from danstronics/ios-s9plus-exynos core/userland/src/camera_device.c (MIT, LICENSE.HakiOS beside it);
  * changes marked "Note FE".
  *
- * The phone's cameras as Darwin's capture stack wants them: a FigCaptureDevice with two FigCaptureStreams,
- * the wide camera as the back camera and the front one as the front camera, made for mediaserverd's
+ * The phone's front camera as Darwin's capture stack wants it: a FigCaptureDevice with one FigCaptureStream,
+ * made for mediaserverd's
  * BWFigCaptureDeviceVendor in place of the device Apple's H10ISP.mediacapture makes of the iPhone's ISP
  * (part of libhakios.media.dylib; inject_media.c gives the vendor our device's create function when
  * the kernel has a camera: cam=5).
@@ -19,12 +19,10 @@
  * camera_isp.c (exposure, white balance kept to the sensor's reference lights, the colour matrix and
  * lens shading of the camera's own tuning, gamma, zoom), one pixel buffer for each output, with the
  * metadata the graph keeps its frame statistics and its zoom by. The kernel gives one sensor's frames
- * at a time: a stream that starts stops the other's frames and has the kernel change sensors.
+ * at a time: the one stream selects the front sensor.
  *
- * The formats the streams offer are named as the iPhone X's cameras' are in CMCapture's
- * D22/AVCaptureSession.plist (FigCaptureStreamFormats, by the sensor sizes and frame rates the plist
- * matches them by), so that their AVCaptureDevice formats and session presets resolve: the pictures
- * are scaled from the sensor's frames to whatever size is asked for.
+ * The source format describes the kernel's actual binned frame size. The outputs offer that size and
+ * a 720p crop; the ISP scales and crops the source frames to the graph's buffer dimensions.
  *
  * The shutter: StillImageCaptureNow asks for one frame of the whole sensor on the StillImage output
  * (the time machine's TimeMachineSuspendNow/ResumeNow are taken and ignored). Focus, where there is
@@ -126,7 +124,6 @@ static OSStatus (*derived_create)(CFAllocatorRef, const struct vtable *, CMBaseC
 static void *(*derived_storage)(CMBaseObjectRef);
 static CMBaseClassID (*device_class_id)(void);
 static CMBaseClassID (*stream_class_id)(void);
-static CFStringRef port_back;           /* kFigCapturePortType_BackFacingCamera */
 static CFStringRef port_front;          /* kFigCapturePortType_FrontFacingCamera */
 
 /*
@@ -171,8 +168,6 @@ find_functions(void)
 	derived_storage = dlsym(RTLD_DEFAULT, "CMBaseObjectGetDerivedStorage");
 	device_class_id = dlsym(RTLD_DEFAULT, "FigCaptureDeviceGetClassID");
 	stream_class_id = dlsym(RTLD_DEFAULT, "FigCaptureStreamGetClassID");
-	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_BackFacingCamera");
-	port_back = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCapturePortType_FrontFacingCamera");
 	port_front = port != NULL ? *port : NULL;
 	port = dlsym(RTLD_DEFAULT, "kFigCaptureSampleBufferAttachmentKey_MetadataDictionary");
@@ -189,8 +184,7 @@ find_functions(void)
 		    "metadata, and the shutter will wait for ever");
 		md_attachment = NULL;
 	}
-	if (derived_create == NULL || derived_storage == NULL || device_class_id == NULL || stream_class_id == NULL || port_back == NULL ||
-	    port_front == NULL) {
+	if (derived_create == NULL || derived_storage == NULL || device_class_id == NULL || stream_class_id == NULL || port_front == NULL) {
 		say("CoreMedia's or CMCapture's functions are not there: no camera");
 		return false;
 	}
@@ -361,7 +355,7 @@ output_info(int width, int height)
 }
 
 static CFDictionaryRef
-format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov)
+format(int sensor_width, int sensor_height, int output_width, int output_height, int max_fps, bool binned, double fov)
 {
 	CFMutableDictionaryRef f = (CFMutableDictionaryRef)new_dict(), outputs = (CFMutableDictionaryRef)new_dict();
 	CMVideoFormatDescriptionRef fd = NULL;
@@ -388,9 +382,9 @@ format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov
 	put(f, "DefaultAEMaxGain", number_f(64));
 
 	/*
-	 * The sensor crop geometry the capture-graph builder reads off this format to resolve non-zero
+	 * The delivered-frame crop geometry the capture-graph builder reads off this format to resolve non-zero
 	 * output dimensions (confirmed by a hook: -[FigCaptureSourceVideoFormat sensorCropDimensions] /
-	 * postGDCCropDimensions] return these). Everything spans the full sensor: no GDC crop.
+	 * postGDCCropDimensions] return these). Everything spans the full delivered frame: no GDC crop.
 	 */
 	put(f, "SensorCropWidth", number_i(sensor_width));
 	put(f, "SensorCropHeight", number_i(sensor_height));
@@ -401,9 +395,9 @@ format(int sensor_width, int sensor_height, int max_fps, bool binned, double fov
 	put(f, "GeometricDistortionCorrectedNativeWidth", number_i(sensor_width));
 	put(f, "GeometricDistortionCorrectedNativeHeight", number_i(sensor_height));
 
-	put(outputs, "PrimaryScaler", output_info(sensor_width, sensor_height));
-	put(outputs, "SecondaryScaler", output_info(sensor_width, sensor_height));
-	put(outputs, "StillImage", output_info(sensor_width, sensor_height));
+	put(outputs, "PrimaryScaler", output_info(output_width, output_height));
+	put(outputs, "SecondaryScaler", output_info(output_width, output_height));
+	put(outputs, "StillImage", output_info(output_width, output_height));
 	put(f, "SupportedOutputs", outputs);
 	return f;
 }
@@ -432,22 +426,29 @@ static const char *const output_names[OUTPUTS] = { "PrimaryScaler", "SecondarySc
 #define MAX_ZOOM        16              /* (the most the iPhone X's wide camera zooms digitally) */
 
 /*
- * The device's cameras, a stream each, as the iPhone X's are in CMCapture's D22/AVCaptureSession.plist
- * (its devices' uniqueIDs, and the stream formats its formats and presets are matched to by sensor size
- * and frame rate): the wide camera as the back camera, the front one as the front camera. The kernel
- * gives one sensor's frames at a time; a stream's frames start with its own sensor's (see worker()).
+ * The S7 Flat has one implemented camera: its front S5K4E6. The kernel gives it binned 1304x980
+ * RAW10 frames. The second format is a 720p crop made by this ISP from those same frames; advertising
+ * iPhone X sensor dimensions here made the capture graph crop the much smaller frame incorrectly.
  */
 static const struct camera {
 	uint32_t        sensor;         /* the kernel's (the frames' sensor, HAKIOS_CAMERA_SENSOR) */
 	const char      *name, *unique_id;
 	bool            turned;         /* its sensor the other way up from the iPhone's: the pictures turned half round */
+	int             frame_width, frame_height; /* the dimensions actually delivered by the kernel */
 	double          focal_length, f_number, pixel_size, fov;
-	int             formats[2][3];  /* sensor width, height, frames a second of "Photo" and of a video format */
-} cameras[2] = {
-	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", false, 4.0, 1.8, 1.22, 65.0,
-	  { { 4032, 3024, 30 }, { 4224, 2376, 60 } } },        /* "Photo", "Video-60" */
-	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", false,   /* Note FE: the 4E6 reads out turned already (0x0101 = 3) */ 2.87, 2.2, 1.0, 70.0,
-	  { { 3088, 2320, 30 }, { 3840, 2160, 30 } } },        /* "Photo", "Video-30" */
+	int             formats[2][3];  /* output width, height, frames a second: still and 720p crop */
+} front_camera = {
+	.sensor = 2,
+	.name = "Front Camera",
+	.unique_id = "com.apple.avfoundation.avcapturedevice.built-in_video:1",
+	.turned = false,                /* S5K4E6 is already oriented by register 0x0101 = 3 */
+	.frame_width = 1304,
+	.frame_height = 980,
+	.focal_length = 2.87,
+	.f_number = 2.2,
+	.pixel_size = 1.0,
+	.fov = 70.0,
+	.formats = { { 1304, 980, 30 }, { 1280, 720, 30 } },
 };
 
 struct stream {
@@ -1592,7 +1593,7 @@ worker(void *context)
  * takes a moment to settle and the exposure longer), the second only when the graph starts the
  * stream itself (`graph` true, the FigCaptureStream start method).
  */
-static CMBaseObjectRef all_streams[2];  /* the device's, back and front */
+static CMBaseObjectRef all_streams[1];  /* the single physical front camera */
 static OSStatus stream_stop(CMBaseObjectRef o);
 
 static OSStatus
@@ -1609,8 +1610,8 @@ stream_begin(CMBaseObjectRef o, bool graph)
 	if (s->running) {
 		return 0;
 	}
-	/* one camera at a time: the kernel gives one sensor's frames (the other stream's worker stopped first) */
-	for (int i = 0; i < 2; i++) {
+	/* one physical sensor: stop its previous stream worker before starting another reservation */
+	for (int i = 0; i < 1; i++) {
 		if (all_streams[i] != NULL && all_streams[i] != o && stream_of(all_streams[i])->running) {
 			say("stream: the %s's frames stop for the %s's", stream_of(all_streams[i])->camera->name, s->camera->name);
 			(void)stream_stop(all_streams[i]);
@@ -1753,7 +1754,7 @@ static CFStringRef
 stream_description(CMBaseObjectRef o)
 {
 	(void)o;
-	return CFRetain(CFSTR("<HakiosCaptureStream: the wide camera>"));
+	return CFRetain(CFSTR("<HakiosCaptureStream: the Galaxy S7 front camera>"));
 }
 
 static const struct base_class stream_base = {
@@ -1789,8 +1790,12 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
 		s->out[i].name = output_names[i];
 	}
 
-	CFDictionaryRef f[2] = { format(camera->formats[0][0], camera->formats[0][1], camera->formats[0][2], false, camera->fov),
-		format(camera->formats[1][0], camera->formats[1][1], camera->formats[1][2], false, camera->fov) };
+	CFDictionaryRef f[2] = {
+		format(camera->frame_width, camera->frame_height, camera->formats[0][0], camera->formats[0][1], camera->formats[0][2], true,
+		    camera->fov),
+		format(camera->frame_width, camera->frame_height, camera->formats[1][0], camera->formats[1][1], camera->formats[1][2], true,
+		    camera->fov),
+	};
 
 	s->formats = CFArrayCreate(NULL, (const void **)f, 2, &kCFTypeArrayCallBacks);
 	s->supported = supported(stream_props, sizeof(stream_props) / sizeof(stream_props[0]));
@@ -1907,7 +1912,7 @@ static CFStringRef
 device_description(CMBaseObjectRef o)
 {
 	(void)o;
-	return CFRetain(CFSTR("<HakiosCaptureDevice: the POCO X5 Pro's wide camera>"));
+	return CFRetain(CFSTR("<HakiosCaptureDevice: the Galaxy S7 front camera>"));
 }
 
 static const struct base_class device_base = {
@@ -1924,7 +1929,7 @@ OSStatus
 hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, CMBaseObjectRef *out)
 {
 	static bool found, usable;
-	CMBaseObjectRef device = NULL, stream[2];
+	CMBaseObjectRef device = NULL, stream;
 	struct device *d;
 
 	(void)options;
@@ -1935,28 +1940,21 @@ hakios_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options, C
 	if (!usable || out == NULL) {
 		return ERR_UNSUPPORTED;
 	}
-	if ((stream[0] = stream_create(allocator, &cameras[0], port_back)) == NULL) {
-		return ERR_UNSUPPORTED;
-	}
-	if ((stream[1] = stream_create(allocator, &cameras[1], port_front)) == NULL) {
-		CFRelease(stream[0]);
+	if ((stream = stream_create(allocator, &front_camera, port_front)) == NULL) {
 		return ERR_UNSUPPORTED;
 	}
 	if (derived_create(allocator, &device_vtable, device_class_id(), &device) != 0 || device == NULL) {
-		CFRelease(stream[0]);
-		CFRelease(stream[1]);
+		CFRelease(stream);
 		say("the device cannot be made");
 		return ERR_UNSUPPORTED;
 	}
 	d = derived_storage(device);
 	memset(d, 0, sizeof(*d));
-	d->streams = CFArrayCreate(NULL, (const void **)stream, 2, &kCFTypeArrayCallBacks);
-	all_streams[0] = stream[0];             /* (kept by the device's array) */
-	all_streams[1] = stream[1];
+	d->streams = CFArrayCreate(NULL, (const void **)&stream, 1, &kCFTypeArrayCallBacks);
+	all_streams[0] = stream;                /* (kept by the device's array) */
 	d->supported = supported(device_props, sizeof(device_props) / sizeof(device_props[0]));
-	CFRelease(stream[0]);
-	CFRelease(stream[1]);
+	CFRelease(stream);
 	*out = device;
-	say("the device made: two streams, the back camera and the front one");
+	say("the device made: one stream, the Galaxy S7 front S5K4E6");
 	return 0;
 }
