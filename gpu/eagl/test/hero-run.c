@@ -1103,7 +1103,7 @@ devices_start(__unused void *unused)
       sleep(8);
       mg_cache_set("still-camera", kCFBooleanTrue);
       mg_cache_set("front-facing-camera", kCFBooleanTrue);
-      mg_cache_set("rear-facing-camera", kCFBooleanFalse);
+      mg_cache_set("rear-facing-camera", kCFBooleanTrue);
    } else if (cam > 0) {
       herodrm_log("hero-run: devices: camera level %d: %s", cam,
           sysctlbyname("kern.notefe_cam", NULL, NULL, &cam, sizeof(cam)) == 0 ? "set" : "refused");
